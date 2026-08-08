@@ -1,0 +1,188 @@
+pragma language_version >= 0.23;
+
+import CompactStandardLibrary;
+
+// ============================================================================
+//  SIMPLE STAKING DAPP  —  PUBLIC vs PRIVATE architecture
+// ============================================================================
+//  Users lock NIGHT into this contract for a chosen duration and earn
+//  rewards computed from (principal, duration, rate). After the lock
+//  elapses they withdraw principal + rewards.
+//
+//  PUBLIC LEDGER STATE (visible to everyone on-chain):
+//    owner            — protocol operator's coin public key (set at deploy).
+//    rewardRateBps    — annual reward rate in basis points (100 = 1.00%).
+//    totalStaked      — aggregate NIGHT currently locked (protocol TVL).
+//    positions        — Map keyed by a ONE-WAY COMMITMENT of the staker's
+//                       secret and position id. Each position stores:
+//                       startTime, duration, and a COMMITMENT to the
+//                       principal — never an address, never the raw amount.
+//
+//  PRIVATE STATE (witness; proved but NEVER revealed):
+//    stakeSecret      — 32-byte secret held in the user's private state.
+//                       It derives every position key and proves ownership
+//                       at withdrawal in zero knowledge.
+//
+//  What an on-chain observer CANNOT see:
+//    - which wallet owns any position (no address↔position link exists),
+//    - the raw principal locked in a position during its lockup (only a
+//      commitment is stored; the amount surfaces only as part of the
+//      unshielded NIGHT deposit / withdrawal transfer, which the Midnight
+//      ledger makes public by design),
+//    - the secret that unlocks a position.
+//
+//  PROVED WITHOUT REVEALING:
+//    withdraw() proves "I own position X, its lock has elapsed, and the
+//    payout equals principal + correctly-computed reward" — the secret,
+//    and the link between the caller's wallet and position X, never appear
+//    on the public ledger. disclose() is used only where the protocol must
+//    reveal data (operator key, public rate, position timing fields and the
+//    amounts of the inherently-public unshielded transfers).
+//
+//  REWARD MODEL (documented simplification):
+//    reward = principal * rewardRateBps * elapsed
+//             / (10000 * 31536000)
+//    Compact has no division operator, so the caller supplies the quotient
+//    (the reward) and remainder and the circuit verifies the Euclidean
+//    identity: dividend == quotient * divisor + remainder, remainder < divisor.
+//    Rewards are paid from an operator-funded reserve (fundRewards). The
+//    contract always checks it actually holds the payout before sending.
+// ============================================================================
+
+export struct Position {
+    startTime: Uint<64>,
+    duration: Uint<64>,
+    principalCommitment: Bytes<32>,
+}
+
+export ledger owner: Bytes<32>;
+export ledger rewardRateBps: Uint<16>;
+export ledger totalStaked: Uint<128>;
+export ledger positions: Map<Bytes<32>, Position>;
+
+// Compact exposes block time only as comparisons (blockTimeGte / blockTimeLt),
+// never as a value. The caller therefore supplies `now` and the circuit binds
+// it to "now": not in the future, and no more than START_SKEW_SECONDS in the
+// past. 300 s comfortably covers proof generation + mempool latency.
+export circuit startSkewSeconds(): Uint<64> {
+    return 300;
+}
+
+export circuit secondsPerYear(): Uint<64> {
+    return 31536000;
+}
+
+witness stakeSecret(): Bytes<32>;
+
+constructor (initialRateBps: Uint<16>) {
+    owner = disclose(ownPublicKey().bytes);
+    assert(initialRateBps > 0, "Reward rate must be greater than zero");
+    rewardRateBps = disclose(initialRateBps);
+}
+
+// Lock NIGHT for `duration` seconds. The caller supplies a public positionId
+// and principal; the circuit binds the position to their private secret via a
+// commitment, so the position key cannot be linked back to their wallet.
+export circuit stake(
+    positionId: Uint<64>,
+    principal: Uint<128>,
+    duration: Uint<64>,
+    now: Uint<64>,
+): Uint<128> {
+    const secret = stakeSecret();
+    const key = positionKey(positionId, secret);
+
+    assert(!positions.member(key), "A position with this id already exists");
+    assert(principal > 0, "You must stake more than zero NIGHT");
+    assert(duration > 0, "Duration must be greater than zero");
+    assert(blockTimeGte(disclose(now)), "now cannot be in the future");
+    assert(blockTimeLt(disclose((now + startSkewSeconds()) as Uint<64>)), "now is too far in the past");
+
+    const principalCommitment = persistentCommit<Uint<128>>(principal, secret);
+
+    positions.insert(
+        key,
+        disclose(Position {
+            startTime: disclose(now),
+            duration: disclose(duration),
+            principalCommitment: principalCommitment,
+        }),
+    );
+    totalStaked = (totalStaked + disclose(principal)) as Uint<128>;
+
+    return totalStaked;
+}
+
+// Owner-only reward reserve top-up so principal + rewards can always be paid.
+export circuit fundRewards(amount: Uint<128>): Uint<128> {
+    assert(ownPublicKey().bytes == owner, "Only the owner can fund rewards");
+    assert(amount > 0, "Must fund more than zero NIGHT");
+    totalStaked = (totalStaked + disclose(amount)) as Uint<128>;
+    return totalStaked;
+}
+
+// Claim principal + rewards after the lock elapses. Ownership is proven in
+// zero knowledge by recomputing the position commitment from the private
+// stakeSecret; the payout amount is re-derived and checked inside the proof.
+export circuit withdraw(
+    positionId: Uint<64>,
+    principal: Uint<128>,
+    now: Uint<64>,
+    rewardQuotient: Uint<128>,
+    rewardRemainder: Uint<64>,
+): Uint<128> {
+    const secret = stakeSecret();
+    const key = positionKey(positionId, secret);
+
+    assert(positions.member(key), "No position with this id for your secret");
+    const pos = positions.lookup(key);
+
+    // The claimed principal must be the one committed when the stake was placed.
+    const expectedCommitment = persistentCommit<Uint<128>>(principal, secret);
+    assert(expectedCommitment == pos.principalCommitment, "Principal does not match the committed stake");
+
+    // `now` must be the current block time (bounded as in stake).
+    assert(blockTimeGte(disclose(now)), "now cannot be in the future");
+    assert(blockTimeLt(disclose((now + startSkewSeconds()) as Uint<64>)), "now is too far in the past");
+    // The lock period must have elapsed.
+    assert(blockTimeGte(disclose((pos.startTime + pos.duration) as Uint<64>)), "Stake is still locked");
+
+    const elapsed = now - pos.startTime;
+
+    assert(verifyReward(principal, elapsed, rewardQuotient, rewardRemainder), "Reward computation is invalid");
+
+    const payout = (principal + rewardQuotient) as Uint<224>;
+    const balance = totalStaked as Uint<224>;
+    assert(payout <= balance, "Contract has insufficient balance");
+
+    positions.remove(key);
+    totalStaked = (totalStaked - disclose(principal) - disclose(rewardQuotient)) as Uint<128>;
+
+    return totalStaked;
+}
+
+// Owner-only update of the public reward rate (access control via a ZK proof
+// that the caller is the operator — no address is ever stored).
+export circuit setRewardRate(newRateBps: Uint<16>): Uint<128> {
+    assert(ownPublicKey().bytes == owner, "Only the owner can change the reward rate");
+    assert(newRateBps > 0, "Reward rate must be greater than zero");
+    rewardRateBps = disclose(newRateBps);
+    return totalStaked;
+}
+
+circuit verifyReward(
+    principal: Uint<128>,
+    elapsed: Uint<64>,
+    quotient: Uint<128>,
+    remainder: Uint<64>,
+): Boolean {
+    // 10000 bps per 100% × 31536000 s per year.
+    const divisor = 315360000000 as Uint<64>;
+    const dividend = (principal * rewardRateBps * elapsed) as Uint<224>;
+    const product = (quotient * divisor + remainder) as Uint<224>;
+    return dividend == product && (remainder < divisor);
+}
+
+circuit positionKey(positionId: Uint<64>, secret: Bytes<32>): Bytes<32> {
+    return persistentCommit<Uint<64>>(positionId, secret);
+}

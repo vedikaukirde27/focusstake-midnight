@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FocusStake — Privacy-Preserving Study Vault</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+  <!-- ================================================================
+       ORBIT BAR — Top navigation / wallet header
+       ================================================================ -->
+  <header class="orbit-bar">
+    <div class="orbit-bar__brand">
+      <span class="orbit-bar__logo">⬡</span>
+      <span class="orbit-bar__title">FocusStake</span>
+      <span class="orbit-bar__subtitle">Privacy-Preserving Study Vault</span>
+    </div>
+
+    <div class="orbit-bar__wallet" id="walletSection">
+      <!-- Shown when disconnected -->
+      <div id="walletDisconnected">
+        <button class="btn btn--outline" id="btnConnect" onclick="app.connectWallet()">
+          Connect Wallet
+        </button>
+      </div>
+
+      <!-- Shown when connected (hidden by default) -->
+      <div id="walletConnected" class="wallet-info hidden">
+        <span class="wallet-dot"></span>
+        <span class="wallet-address" id="walletAddress">mnx1...abcd</span>
+        <button class="btn btn--ghost btn--sm" onclick="app.disconnectWallet()">Disconnect</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- ================================================================
+       PULSE GRID — Live protocol statistics
+       ================================================================ -->
+  <section class="pulse-grid" aria-label="Protocol Statistics">
+    <div class="stat-card">
+      <div class="stat-card__label">Total Staked</div>
+      <div class="stat-card__value" id="statTotalStaked">0 NIGHT</div>
+      <div class="stat-card__change positive">↑ Protocol TVL</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-card__label">Reward Rate</div>
+      <div class="stat-card__value" id="statRewardRate">5.00%</div>
+      <div class="stat-card__change">Annual Basis Points: 500</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-card__label">Active Positions</div>
+      <div class="stat-card__value" id="statPositions">0</div>
+      <div class="stat-card__change">Hidden by ZK proofs</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-card__label">Sessions Completed</div>
+      <div class="stat-card__value" id="statSessions">0</div>
+      <div class="stat-card__change positive">↑ Focus earned</div>
+    </div>
+  </section>
+
+  <!-- ================================================================
+       MAIN CONTENT — Two-column layout: Vault Panel + Timer
+       ================================================================ -->
+  <main class="main-content">
+
+    <!-- ============================================================
+         LEFT COLUMN — Vault Panel + Reward Estimate + Withdraw
+         ============================================================ -->
+    <div class="left-column">
+
+      <!-- VAULT PANEL — Stake inputs -->
+      <section class="card vault-panel" aria-label="Stake Tokens">
+        <div class="card__header">
+          <h2 class="card__title">🔒 Lock Your Stake</h2>
+          <p class="card__description">
+            Lock NIGHT tokens before your study session. Your ownership is proven
+            via a zero-knowledge commitment — no wallet address ever appears on-chain.
+          </p>
+        </div>
+
+        <div class="card__body">
+          <!-- Amount input -->
+          <div class="form-group">
+            <label class="form-label" for="inputAmount">
+              Amount to Stake
+              <span class="form-hint">in NIGHT tokens</span>
+            </label>
+            <div class="input-wrapper">
+              <input
+                type="number"
+                id="inputAmount"
+                class="form-input"
+                placeholder="e.g. 100"
+                min="1"
+                step="1"
+                oninput="app.onAmountChange(this.value)"
+              />
+              <span class="input-suffix">NIGHT</span>
+            </div>
+          </div>
+
+          <!-- Duration input -->
+          <div class="form-group">
+            <label class="form-label" for="inputDuration">
+              Lock Duration
+              <span class="form-hint">how many days to lock</span>
+            </label>
+            <div class="input-wrapper">
+              <input
+                type="number"
+                id="inputDuration"
+                class="form-input"
+                placeholder="e.g. 7"
+                min="1"
+                max="365"
+                step="1"
+                oninput="app.onDurationChange(this.value)"
+              />
+              <span class="input-suffix">DAYS</span>
+            </div>
+          </div>
+
+          <!-- Generated stake secret (private — never sent to chain) -->
+          <div class="form-group">
+            <label class="form-label">
+              Your Stake Secret
+              <span class="form-hint privacy-badge">🔐 Private — never leaves your browser</span>
+            </label>
+            <div class="secret-display">
+              <code class="secret-value" id="stakeSecretDisplay">—</code>
+              <button class="btn btn--ghost btn--sm" onclick="app.regenerateSecret()" title="Generate new secret">
+                ↻ New
+              </button>
+            </div>
+            <p class="form-warning">
+              ⚠️ Save this secret! You need it to withdraw your stake.
+            </p>
+          </div>
+
+          <!-- Stake button -->
+          <button
+            class="btn btn--primary btn--full"
+            id="btnStake"
+            onclick="app.stakeTokens()"
+            disabled
+          >
+            Lock Tokens &amp; Start Session
+          </button>
+        </div>
+      </section>
+
+      <!-- REWARD ESTIMATE SECTION -->
+      <section class="card reward-panel" aria-label="Reward Estimate">
+        <div class="card__header">
+          <h2 class="card__title">📈 Reward Estimate</h2>
+        </div>
+        <div class="card__body">
+          <div class="reward-breakdown">
+            <div class="reward-row">
+              <span>Principal</span>
+              <span id="rewardPrincipal">0 NIGHT</span>
+            </div>
+            <div class="reward-row">
+              <span>Rate</span>
+              <span id="rewardRate">5.00% APY</span>
+            </div>
+            <div class="reward-row">
+              <span>Duration</span>
+              <span id="rewardDuration">0 days</span>
+            </div>
+            <div class="reward-row reward-row--divider"></div>
+            <div class="reward-row reward-row--total">
+              <span>Est. Reward</span>
+              <span id="rewardEstimate" class="reward-highlight">0 NIGHT</span>
+            </div>
+            <div class="reward-row reward-row--total">
+              <span>Total Payout</span>
+              <span id="rewardTotal" class="reward-highlight">0 NIGHT</span>
+            </div>
+          </div>
+          <p class="reward-note">
+            Formula: <code>reward = amount × rateBps × days / (10000 × 365)</code>
+          </p>
+        </div>
+      </section>
+
+      <!-- PRIVATE WITHDRAW SECTION -->
+      <section class="card withdraw-panel" aria-label="Withdraw Stake" id="withdrawPanel">
+        <div class="card__header">
+          <h2 class="card__title">🔓 Private Withdraw</h2>
+          <p class="card__description">
+            Prove ownership in zero knowledge. Your secret recomputes the position
+            commitment — no address is revealed on-chain.
+          </p>
+        </div>
+        <div class="card__body">
+          <!-- Position id and secret inputs for withdrawal -->
+          <div class="form-group">
+            <label class="form-label" for="withdrawPositionId">Position ID</label>
+            <input
+              type="number"
+              id="withdrawPositionId"
+              class="form-input"
+              placeholder="Your position ID"
+              min="0"
+            />
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="withdrawSecret">
+              Stake Secret
+              <span class="form-hint privacy-badge">🔐 Used locally to build ZK proof</span>
+            </label>
+            <input
+              type="text"
+              id="withdrawSecret"
+              class="form-input font-mono"
+              placeholder="0x..."
+            />
+          </div>
+
+          <!-- Withdraw status indicator -->
+          <div class="withdraw-status" id="withdrawStatus">
+            <div class="status-row" id="statusLockElapsed">
+              <span class="status-icon">⏳</span>
+              <span>Lock period elapsed</span>
+              <span class="status-badge" id="badgeLockElapsed">Pending</span>
+            </div>
+            <div class="status-row" id="statusOwnership">
+              <span class="status-icon">🔐</span>
+              <span>Ownership proof (ZK)</span>
+              <span class="status-badge" id="badgeOwnership">Pending</span>
+            </div>
+            <div class="status-row" id="statusBalance">
+              <span class="status-icon">💰</span>
+              <span>Contract balance check</span>
+              <span class="status-badge" id="badgeBalance">Pending</span>
+            </div>
+          </div>
+
+          <button
+            class="btn btn--success btn--full"
+            id="btnWithdraw"
+            onclick="app.withdrawTokens()"
+          >
+            Withdraw Principal + Rewards
+          </button>
+        </div>
+      </section>
+
+    </div><!-- /left-column -->
+
+    <!-- ============================================================
+         RIGHT COLUMN — Focus Timer
+         ============================================================ -->
+    <div class="right-column">
+      <section class="card timer-panel" aria-label="Focus Timer">
+        <div class="card__header">
+          <h2 class="card__title">🎯 Focus Timer</h2>
+          <p class="card__description">
+            25-minute Pomodoro session. Complete your study block to unlock withdrawal.
+          </p>
+        </div>
+
+        <div class="card__body timer-body">
+
+          <!-- Circular progress ring -->
+          <div class="timer-ring-container" role="timer" aria-label="Focus countdown timer">
+            <svg class="timer-ring" viewBox="0 0 200 200" aria-hidden="true">
+              <!-- Background track -->
+              <circle
+                class="timer-ring__track"
+                cx="100" cy="100" r="88"
+                fill="none"
+                stroke-width="8"
+              />
+              <!-- Progress arc — stroke-dashoffset animated via JS -->
+              <circle
+                class="timer-ring__progress"
+                id="timerRingProgress"
+                cx="100" cy="100" r="88"
+                fill="none"
+                stroke-width="8"
+                stroke-linecap="round"
+                transform="rotate(-90 100 100)"
+              />
+            </svg>
+
+            <!-- Time display inside the ring -->
+            <div class="timer-display">
+              <div class="timer-time" id="timerDisplay">25:00</div>
+              <div class="timer-label" id="timerLabel">Ready</div>
+            </div>
+          </div>
+
+          <!-- Demo mode toggle -->
+          <div class="demo-toggle">
+            <label class="toggle-label">
+              <input
+                type="checkbox"
+                id="demoMode"
+                onchange="app.toggleDemoMode(this.checked)"
+              />
+              <span class="toggle-text">⚡ Demo mode (10 seconds)</span>
+            </label>
+          </div>
+
+          <!-- Timer controls -->
+          <div class="timer-controls">
+            <button
+              class="btn btn--primary"
+              id="btnStartTimer"
+              onclick="app.startTimer()"
+              disabled
+            >
+              ▶ Start Focus
+            </button>
+            <button
+              class="btn btn--ghost"
+              id="btnResetTimer"
+              onclick="app.resetTimer()"
+            >
+              ↺ Reset
+            </button>
+          </div>
+
+          <!-- Session state indicator -->
+          <div class="session-state" id="sessionState">
+            <div class="session-badge session-badge--idle" id="sessionBadge">
+              🔴 Session Not Started
+            </div>
+          </div>
+
+          <!-- Session info (shown after session completes) -->
+          <div class="session-complete hidden" id="sessionComplete">
+            <div class="session-complete__icon">✅</div>
+            <div class="session-complete__title">Session Complete!</div>
+            <div class="session-complete__body">
+              Your focus session is verified. You can now withdraw your
+              principal and rewards.
+            </div>
+            <button
+              class="btn btn--success btn--full"
+              onclick="app.completeSession()"
+            >
+              Claim Rewards →
+            </button>
+          </div>
+
+        </div><!-- /timer-body -->
+      </section>
+
+      <!-- PRIVACY EXPLAINER CARD -->
+      <section class="card privacy-card" aria-label="How privacy works">
+        <div class="card__header">
+          <h2 class="card__title">🛡️ How Privacy Works</h2>
+        </div>
+        <div class="card__body">
+          <ol class="privacy-steps">
+            <li>
+              <strong>Secret generated locally</strong><br/>
+              A 32-byte random secret is created in your browser. It never
+              leaves your device.
+            </li>
+            <li>
+              <strong>Commitment stored on-chain</strong><br/>
+              Only <code>persistentCommit(positionId, secret)</code> is stored
+              in the Midnight ledger — not your wallet address.
+            </li>
+            <li>
+              <strong>ZK proof at withdrawal</strong><br/>
+              The Midnight proof server re-derives the commitment from your
+              secret and proves you own the position — without revealing it.
+            </li>
+            <li>
+              <strong>No wallet–position link</strong><br/>
+              An on-chain observer sees only a commitment and a payout transfer
+              — never which wallet holds which position.
+            </li>
+          </ol>
+        </div>
+      </section>
+
+    </div><!-- /right-column -->
+
+  </main>
+
+  <!-- ================================================================
+       TOAST NOTIFICATION CONTAINER
+       ================================================================ -->
+  <div class="toast-container" id="toastContainer" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- App script -->
+  <script src="app.js"></script>
+
+</body>
+</html>

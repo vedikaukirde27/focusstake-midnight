@@ -1,0 +1,8 @@
+{
+  "version": 3,
+  "file": "index.js",
+  "sourceRoot": "../../../../",
+  "sources": ["contracts/probe.compact", "compiler/standard-library.compact"],
+  "names": [],
+  "mappings": ";;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;EAgBA;;;;;;;;;;;;;MAKA,AAAA,KAoBC;;;;;cApBoB,YAAoB;cAAE,WAAoB;cAAE,WAAmB;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;yCAA/D,YAAoB,+BAAE,WAAoB,+BAAE,WAAmB;;;;;;;;;uCAA/D,YAAoB;uCAAE,WAAoB;uCAAE,WAAmB;;;OAoBnF;;;;GAtBA;EAHD;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;IANA;;;;;;;;;yEAA+B;IAC/B;;;;;;;;;;yEAAkD;IAClD;;;;;;;;;yEAAqC;UAKjC,KAAK;IAAL;;;;;;;2HAAA,KAAK;;yEAAA;UACL,KAAW;IAAX;;;;;;;2HAAA,KAAW;;yEAAA;;;;;;;GACd;ECkQD,AAAA,0CAA2B;mCAClB;;;;;;;;;;;0JAAyB;;;;;;EAGlC,AAAA,2CAA4B;2DACN;;EA1RtB,AAAA,oBAAA,SAAA;;uDAAA;uDAAA;;;EAAA,AAAA,oBAAA,SAAA;;uDAAA;uDAAA;;;EAAA,AAAA;;;;;;;;EDcA,AAAA,cAAiC;;0DAAjC,WAAiC;;;;;;;;;;;;;;GAAA;EAOjC,AAAA,QAoBC,4BApBoB,YAAoB,EAAE,WAAoB,EAAE,WAAmB;UAC1E,QAAsB;UACtB,KAAoD,4BAAnB,YAAU,EAAE,QAAM;qDACjD;;;;;;;;;;;4KAAiB,KAAG;;;;0HAAX;;UACjB,KAAS,gBAGmB,WAAS;;;+CAEoB,WAAS,EAAE,QAAM;IAL1E;;;;;;;;;;2HACI,KAAG;;;2HADP,KAAS;;;wEAAA;UAQT,KAAW;;;;;6CAAI;;;;;;;;;;;kHAAW;;qBAAY,WAAS;IAA/C;;;;;;;2HAAA,KAAW;;yEAAA;;;iDACkB,WAAS;;;;;;;;;mDACV,WAAS;;oDAC9B;;;;;;;;;;;2KAAiB,KAAG;;;;yHAAX;;UACV,KAA2B,2BAArB;;;;;;;;;;;;;;qIAAiB,KAAG;;;+GAAX;0CACd,KAAG,YAAc,WAAS;;IACjC;;;;;;;;;;2HAAiB,KAAG;;;wEAAX;WACF,KAAG;GACb;;;;;;;;;;;;;;;;;;;;IA/BD;qCAAA;;;;;;;;;;;0GAA+B;KAAA;IAC/B;;;;;uCAAA;;;;;;;;;;;;;;;;4GAAkD;;;;;;uCAAlD;;;;;;;;;;;;4GAAkD;;;;;;;;;;;;;;uCAAlD;;;;;;;;;;;;;;;4GAAkD;;;;;;;;;;;;;;uCAAlD;;;;;;;;;;;;;;;;;4GAAkD;;;;;;;;;KAAA;IAClD;qCAAA;;;;;;;;;;;0GAAqC;KAAA;;;;;;;;;;"
+}

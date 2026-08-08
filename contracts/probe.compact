@@ -1,0 +1,42 @@
+pragma language_version >= 0.23;
+
+import CompactStandardLibrary;
+
+export struct Position {
+    startTime: Uint<64>,
+    duration: Uint<64>,
+    principalCommitment: Bytes<32>,
+}
+
+export ledger owner: Bytes<32>;
+export ledger positions: Map<Bytes<32>, Position>;
+export ledger totalStaked: Uint<128>;
+
+witness stakeSecret(): Bytes<32>;
+
+constructor () {
+    owner = disclose(ownPublicKey().bytes);
+    totalStaked = disclose(0 as Uint<128>);
+}
+
+export circuit probe(positionId: Uint<64>, principal: Uint<128>, startTime: Uint<64>): Uint<64> {
+    const secret = stakeSecret();
+    const key = persistentCommit<Uint<64>>(positionId, secret);
+    assert(!positions.member(key), "exists");
+    positions.insert(
+        key,
+        disclose(Position {
+            startTime: disclose(startTime),
+            duration: disclose(100 as Uint<64>),
+            principalCommitment: persistentCommit<Uint<128>>(principal, secret),
+        }),
+    );
+    totalStaked = (totalStaked + disclose(principal)) as Uint<128>;
+    assert(blockTimeGte(disclose(startTime)), "future");
+    assert(blockTimeLt(disclose(startTime) + 600 as Uint<64>), "past");
+    assert(positions.member(key), "missing");
+    const pos = positions.lookup(key);
+    assert(pos.startTime == startTime, "mismatch");
+    positions.remove(key);
+    return pos.duration;
+}
