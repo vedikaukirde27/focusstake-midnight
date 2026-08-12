@@ -390,3 +390,6 @@ All provable.  All private.  All on Midnight.
 
 ## Demo Video
 A short demo showing wallet connection and a successful circuit call is included in the submission package.
+
+## Live Demo
+Deployment link will be added after hosting on Netlify.
