@@ -55,7 +55,7 @@ without ever revealing their wallet address or stake amount on-chain.
 │   └──────────────────────────┬──────────────────────────────────┘   │
 │                               │  calls                               │
 │   ┌───────────────────────────▼─────────────────────────────────┐   │
-│   │  src/client.js  — Midnight SDK wrappers (stubs for demo)     │   │
+│   │  src/client.js  — Midnight SDK wrappers (real network calls)        │   │
 │   │                                                               │   │
 │   │  connectWallet()   disconnectWallet()   deployContract()      │   │
 │   │  stake()           withdraw()           fundRewards()          │   │
@@ -175,33 +175,51 @@ reward = amount × rateBps × days / (10000 × 365)
 ```
 simple-staking/
 ├── contracts/
-│   ├── staking.compact      ← Main ZK staking contract (do not overwrite)
-│   └── probe.compact        ← Minimal probe contract
+│   ├── staking.compact         ← Main ZK staking contract (do not overwrite)
+│   ├── probe.compact           ← Minimal probe contract
+│   └── managed/staking/        ← Generated contract client (JS + type defs)
+├── managed/
+│   ├── keys/                   ← .prover / .verifier proof keys (5.9 MB)
+│   └── zkir/                   ← .bzkir circuit IRs (56 KB)
 ├── frontend/
-│   ├── index.html           ← Single-page Focus Console
-│   ├── style.css            ← Dark Midnight theme
-│   └── app.js               ← Vanilla JS — state, timer, stake/withdraw
+│   ├── index.html              ← Single-page Focus Console
+│   ├── style.css               ← Dark Midnight theme
+│   ├── config.js               ← Runtime config (contract, network, /managed URL)
+│   ├── app.js                  ← Vite entry — UI state, timer, stake/withdraw
+│   ├── package.json            ← SDK deps + Vite build tooling
+│   ├── vite.config.mjs         ← Edda-style Vite config (wasm + node polyfills)
+│   ├── scripts/copy-managed.mjs← Copies proof artifacts into frontend/managed/
+│   ├── dist/                   ← Build output (app.js + wasm assets)
+│   └── managed/                ← Proof artifacts copied at build time
 ├── src/
-│   └── client.js            ← Midnight SDK wrappers (stubs + TODO comments)
+│   └── client.js               ← Real Midnight SDK wrappers (midnight-js@4.x)
 ├── tests/
-│   └── README.md            ← Full test strategy document
-└── README.md                ← This file
+│   └── README.md               ← Full test strategy document
+└── README.md                   ← This file
 ```
 
 ---
 
 ## 6. Demo Flow
 
-Follow these steps during a live hackathon demo:
+Follow these steps during a live demo (real Midnight Preprod network):
+
+### Step 0 — Prerequisites
+- Install the **Midnight Lace** wallet extension and fund it on **Preprod**.
+- Start the local **proof server** on `http://localhost:6300`
+  (e.g. `docker run --rm -p 6300:6300 midnightntwrk/proof-server:8.1.0`).
 
 ### Step 1 — Connect Wallet
-Click **Connect Wallet** in the top-right corner.
-A simulated Midnight Lace wallet address appears.
+Click **Connect Wallet**. Lace opens; approve the connection. The app
+verifies the wallet is on the **preprod** network, joins the deployed
+contract, and reveals your shielded address in the Orbit Bar.
 
 ### Step 2 — Configure Your Stake
 - Enter an **amount** (e.g. `100` NIGHT).
 - Enter a **duration** (e.g. `7` days).
-- Your **Stake Secret** is auto-generated. Point out: *"This 32-byte secret never leaves the browser."*
+- Your **Stake Secret** is generated on first connect and stored privately in
+  your browser (scoped per wallet address). Point out: *"This 32-byte secret
+  never leaves the browser."*
 
 ### Step 3 — Review Reward Estimate
 The Reward Estimate panel updates live:
@@ -215,30 +233,33 @@ Total Payout: 100.0959 NIGHT
 ```
 
 ### Step 4 — Lock Tokens
-Click **Lock Tokens & Start Session**.
-The simulated flow shows:
-1. `Generating proof…` (ZK commitment built)
-2. `Submitting transaction…` (sent to Midnight node)
+Click **Lock Tokens & Start Session**. The flow:
+1. `Generating proof…` — the SDK fetches proof keys from `/managed`, then the
+   proof server at `:6300` builds the ZK commitment.
+2. `Submitting transaction…` — the wallet balances the tx, then it's submitted.
 3. ✅ Toast: *"Position #1 locked: 100 NIGHT for 7 days."*
 
-Pulse Grid updates: **Total Staked** and **Active Positions** increment.
+Pulse Grid refreshes from the indexer: **Total Staked** and **Active Positions**
+now reflect real on-chain state.
 
 ### Step 5 — Start the Focus Timer
 Enable ⚡ **Demo mode (10 seconds)**, then click ▶ **Start Focus**.
-The circular SVG ring counts down.
-After 10 seconds: ✅ **Session Complete!** banner appears.
+The circular SVG ring counts down. After 10 seconds: ✅ **Session Complete!**
+banner appears.
 
 ### Step 6 — Private Withdrawal
 Click **Claim Rewards →** (scrolls to the Withdraw panel).
-Position ID and Secret are pre-filled.
+Position ID, Principal and Secret are pre-filled.
 Click **Withdraw Principal + Rewards**.
 
-The simulated ZK proof flow shows three status checks:
-- ⏳ Lock period elapsed → ✓ Elapsed
-- 🔐 Ownership proof (ZK) → ✓ Verified
-- 💰 Contract balance check → ✓ Sufficient
+The app checks the real on-chain state before submitting:
+- ⏳ Lock period elapsed → ✓ Elapsed (startTime + duration from the ledger)
+- 🔐 Ownership proof (ZK) → ✓ Commitment matches
+- 💰 On-chain inclusion → ✓ Verified on-chain
 
-✅ Toast: *"Received 100.0959 NIGHT (100 principal + 0.0959 reward)."*
+> **Note:** the on-chain lock duration is the number of days you staked for.
+> If the lock hasn't elapsed yet, the app shows *"Still Locked"* — stake a
+> short duration (or wait for the lock to elapse) to complete a withdrawal.
 
 ### Step 7 — Explain the Privacy (use the Privacy card on the right)
 Walk through the 4-step privacy explanation built into the UI.
@@ -247,86 +268,119 @@ Walk through the 4-step privacy explanation built into the UI.
 
 ## 7. Running Locally
 
-No build step required. Serve the `frontend/` directory with any static server:
+The front-end is bundled with **Vite** (the SDK pulls in WASM runtimes and
+Node built-ins, so a bundler is required). Install deps, build, then serve
+the `frontend/` directory:
 
 ```bash
-# Option A — Python (recommended for demos)
+# 1. Install SDK + build tooling
 cd ~/simple-staking/frontend
-python3 -m http.server 3000
+npm install
+
+# 2. Build the bundle (also copies proof artifacts into frontend/managed/)
+npm run build
+
+# 3. Serve the frontend folder
+npm run serve          # python3 -m http.server 3000
+# or use ./run-local.sh from the repo root
 # Open http://localhost:3000
-
-# Option B — Node.js http-server
-npx http-server frontend -p 3000
-
-# Option C — VS Code Live Server
-# Right-click frontend/index.html → "Open with Live Server"
 ```
 
-The demo runs fully in the browser with **simulated SDK calls** — no wallet
-extension or running Docker containers required for the UI demo.
+For development with hot reload:
+
+```bash
+cd frontend && npm run dev    # Vite dev server (uses the same config)
+```
+
+> `npm install` automatically links the installed `node_modules` to the repo
+> root so `src/` and `contracts/` can resolve the SDK packages too (see
+> `frontend/scripts/link-root-node-modules.mjs`).
+
+The UI now talks to the **real Midnight Preprod network**. To run stake /
+withdraw end-to-end you also need:
+
+- The **Midnight Lace** wallet extension, connected to **preprod**.
+- A local **proof server** at `http://localhost:6300` (see §8).
+
+> **Troubleshooting:** if proofs fail, check the proof server is up
+> (`curl http://localhost:6300`) and that your Lace wallet is on Preprod.
 
 ---
 
-## 8. Midnight Local Stack (Docker)
+## 8. Midnight Network Backend
 
-The three Docker containers provide the real Midnight Network backend:
+FocusStake targets **Midnight Preprod**. The app uses three backend pieces:
 
-```bash
-# Check they are running (all should be healthy)
-docker ps
+| Service                 | Endpoint (defaults)                                  | Used for                          |
+|-------------------------|------------------------------------------------------|-----------------------------------|
+| Midnight Lace wallet    | Browser extension (preprod)                          | Key mgmt, balancing, submission   |
+| Proof server (local)    | `http://localhost:6300`                              | ZK proof generation               |
+| Indexer (hosted)        | `https://indexer.preprod.midnight.network/api/v4/graphql` | Read contract state, block time |
 
-# Expected output:
-# demo-indexer        midnightntwrk/indexer-standalone:4.3.3  :8088  healthy
-# demo-node           midnightntwrk/midnight-node:1.0.0       :9944  healthy
-# demo-proof-server   midnightntwrk/proof-server:8.1.0        :6300  healthy
-```
+Proof keys + circuit IRs are served from the front-end's own `/managed/`
+directory (copied by the build), so no external artifact server is needed.
 
-To start from a `docker-compose.yml`:
-
-```bash
-cd ~/midnight-local-dev
-docker compose up -d
-```
-
-To compile and deploy the contract:
+Start a local proof server:
 
 ```bash
-# Compile the Compact contract
-compact compile contracts/staking.compact
-
-# Deploy to local network (requires Midnight CLI and wallet config)
-compact deploy contracts/staking.compact --init-rate-bps 500
+docker run --rm -p 6300:6300 midnightntwrk/proof-server:8.1.0
 ```
+
+Override the proof-server URL at runtime with `?proverServerUri=...` on the
+page URL (see `frontend/config.js`).
+
+> To deploy your own copy of the contract instead of the predeployed one,
+> see `deployContract()` in `src/client.js` (owner-only flow), then update
+> the `contractAddress` in `frontend/config.js`.
 
 ---
 
-## 9. Integrating the Real SDK
+## 9. SDK Integration
 
-`src/client.js` contains every SDK call you need to implement, with detailed
-TODO comments.  The integration path:
+`src/client.js` already contains the **real** Midnight SDK integration using
+`@midnight-ntwrk/midnight-js@4.x`. Key SDK packages (all installed in
+`frontend/package.json`):
 
-```bash
-# 1. Install Midnight SDK packages
-npm install @midnight-ntwrk/midnight-js-contracts \
-            @midnight-ntwrk/midnight-js-network-id \
-            @midnight-ntwrk/midnight-js-types \
-            @midnight-ntwrk/lace-wallet-provider
+| Package                                               | Purpose                              |
+|-------------------------------------------------------|--------------------------------------|
+| `@midnight-ntwrk/midnight-js`                         | `contracts` + `networkId` facade     |
+| `@midnight-ntwrk/compact-js`                          | `CompiledContract` (witnesses)       |
+| `@midnight-ntwrk/ledger-v8`                           | `Transaction` (deserialize)          |
+| `@midnight-ntwrk/compact-runtime`                     | `persistentCommit`, `fromHex`        |
+| `@midnight-ntwrk/midnight-js-indexer-public-data-provider` | Read contract state           |
+| `@midnight-ntwrk/midnight-js-http-client-proof-provider`  | Prove txs via `:6300`           |
+| `@midnight-ntwrk/midnight-js-fetch-zk-config-provider`    | Serve keys/zkir from `/managed` |
 
-# 2. Open src/client.js
-# 3. Search for "TODO" comments — each one has a ready-to-paste code snippet
-# 4. Replace stub implementations one function at a time
-# 5. Test against the local Docker stack
+Architecture of the integration (`src/client.js`):
+
+```
+connectWallet()
+  → window.midnight.connect('preprod')       (Lace)
+  → getConfiguration() / getConnectionStatus()   (network check)
+  → findDeployedContract(providers, { contractAddress, compiledContract,
+                                      privateStateId, initialPrivateState })
+stake() / withdraw()
+  → contract.callTx.stake/withdraw(...)      (ZK proof + submit)
+  → proofProvider   : httpClientProofProvider(:6300)
+  → walletProvider  : balanceUnsealedTransaction (Lace)
+  → midnightProvider: submitTransaction (Lace)
+queryContractState()
+  → getPublicStates(indexerPublicDataProvider, contractAddress)
+  → ledger(state) → totalStaked, rewardRateBps, positions
 ```
 
-Key functions to implement (in order):
+Key wiring decisions:
 
-| Function               | File          | Purpose                            |
-|------------------------|---------------|------------------------------------|
-| `connectWallet()`      | src/client.js | Open Lace wallet, get public key   |
-| `deployContract()`     | src/client.js | Deploy staking.compact to the node |
-| `stake()`              | src/client.js | Call stake circuit, submit TX      |
-| `withdraw()`           | src/client.js | Compute reward quotient, ZK proof  |
-| `queryContractState()` | src/client.js | GraphQL query to the indexer       |
+- **Private state = stake secret.** Stored in `localStorage`, scoped per
+  contract + wallet (`focusstake:stakeSecret:<shieldedAddress>`), never sent
+  to the chain. Position ownership is proven via
+  `persistentCommit(Uint64, positionId, secret)`.
+- **Witness wiring:** `CompiledContract.withWitnesses({ stakeSecret: (ctx) =>
+  [ctx.privateState, fromHex(ctx.privateState)] })`.
+- **Network enforcement:** the app refuses to run unless the wallet reports
+  `preprod`, then sets it via `networkId.setNetworkId('preprod')`.
+- **Reward maths:** no division in Compact, so the caller supplies
+  `rewardQuotient`/`rewardRemainder` and the circuit verifies the identity.
 
 ---
 

@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>FocusStake — Privacy-Preserving Study Vault</title>
   <link rel="stylesheet" href="style.css" />
+  <script src="config.js"></script>
 </head>
 <body>
 
@@ -209,6 +210,20 @@
             />
           </div>
           <div class="form-group">
+            <label class="form-label" for="withdrawPrincipal">
+              Principal Staked
+              <span class="form-hint">in NIGHT tokens</span>
+            </label>
+            <input
+              type="number"
+              id="withdrawPrincipal"
+              class="form-input"
+              placeholder="e.g. 100"
+              min="1"
+              step="1"
+            />
+          </div>
+          <div class="form-group">
             <label class="form-label" for="withdrawSecret">
               Stake Secret
               <span class="form-hint privacy-badge">🔐 Used locally to build ZK proof</span>
@@ -392,8 +407,8 @@
        ================================================================ -->
   <div class="toast-container" id="toastContainer" aria-live="polite" aria-atomic="true"></div>
 
-  <!-- App script -->
-  <script src="app.js"></script>
+  <!-- App bundle (built by `npm run build` in frontend/) -->
+  <script type="module" src="./dist/app.js"></script>
 
 </body>
 </html>

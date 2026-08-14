@@ -1,0 +1,8 @@
+# Node / build output
+node_modules
+frontend/dist/
+frontend/managed/
+frontend/frontend/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*

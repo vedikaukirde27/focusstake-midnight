@@ -1,0 +1,29 @@
+{
+  "name": "focusstake-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "FocusStake — Midnight Network demo front-end (Vite bundle + real SDK)",
+  "scripts": {
+    "build": "node scripts/copy-managed.mjs && vite build",
+    "dev": "vite",
+    "preview": "vite preview",
+    "serve": "python3 -m http.server 3000",
+    "postinstall": "node scripts/link-root-node-modules.mjs"
+  },
+  "dependencies": {
+    "@midnight-ntwrk/compact-js": "2.5.1",
+    "@midnight-ntwrk/compact-runtime": "0.16.0",
+    "@midnight-ntwrk/ledger-v8": "8.1.1",
+    "@midnight-ntwrk/midnight-js": "4.1.1",
+    "@midnight-ntwrk/midnight-js-fetch-zk-config-provider": "4.1.1",
+    "@midnight-ntwrk/midnight-js-http-client-proof-provider": "4.1.1",
+    "@midnight-ntwrk/midnight-js-indexer-public-data-provider": "4.1.1"
+  },
+  "devDependencies": {
+    "@originjs/vite-plugin-commonjs": "^1.0.3",
+    "vite": "^8.2.1",
+    "vite-plugin-node-polyfills": "^0.28.0",
+    "vite-plugin-wasm": "^3.6.0"
+  }
+}

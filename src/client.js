@@ -1,370 +1,543 @@
 /**
  * FocusStake — src/client.js
  * =============================================================================
- * Midnight Network SDK integration layer.
+ * Real Midnight Network SDK integration layer (Midnight Preprod).
  *
- * This file provides clean, beginner-friendly wrappers around the Midnight
- * SDK.  Every function is currently a STUB that simulates success so the
- * front-end demo runs without a real wallet.
+ * Thin, beginner-friendly wrappers around @midnight-ntwrk/midnight-js@4.x:
  *
- * WHEN YOU ARE READY TO INTEGRATE THE REAL SDK:
- *   1. Install the Midnight packages (see TODO comments below).
- *   2. Replace the stub implementations with real SDK calls.
- *   3. The function signatures stay the same — app.js does not need to change.
+ *   connectWallet / disconnectWallet / deployContract
+ *   stake / withdraw / fundRewards / setRewardRate
+ *   queryContractState / getStakeSecret / regenerateStakeSecret
+ *   checkProofServerStatus
  *
- * MIDNIGHT LOCAL STACK (running in Docker):
- *   Midnight Node  : http://localhost:9944  (WebSocket RPC)
- *   Indexer        : http://localhost:8088  (GraphQL)
- *   Proof Server   : http://localhost:6300  (HTTP REST)
+ * This module is bundled into the front-end by Vite (frontend/vite.config.mjs)
+ * and reads its configuration from window.FOCUSSTAKE_CONFIG (frontend/config.js).
  *
- * REFERENCE DOCS:
- *   https://docs.midnight.network/develop/tutorial/
+ * Privacy model:
+ *   • The stake secret (private state) never leaves the browser.
+ *   • Only persistentCommit(positionId, secret) appears on the public ledger.
+ *   • Withdrawals prove ownership with a ZK proof — no wallet↔position link.
  * =============================================================================
  */
 
-'use strict';
-
-// ─── SDK Imports (commented out until you install the packages) ───────────────
-//
-// TODO: Run the following to install Midnight SDK packages:
-//   npm install @midnight-ntwrk/midnight-js-contracts \
-//               @midnight-ntwrk/midnight-js-network-id \
-//               @midnight-ntwrk/midnight-js-types \
-//               @midnight-ntwrk/lace-wallet-provider
-//
-// Then uncomment these imports:
-//
-// import { createMidnightLaceProvider }
-//   from '@midnight-ntwrk/lace-wallet-provider';
-// import { MidnightProvider }
-//   from '@midnight-ntwrk/midnight-js-types';
-// import { deployContract, findDeployedContract }
-//   from '@midnight-ntwrk/midnight-js-contracts';
-//
-// ---------------------------------------------------------------------------
+import { contracts, networkId } from '@midnight-ntwrk/midnight-js';
+import { Transaction } from '@midnight-ntwrk/ledger-v8';
+import {
+  CompactTypeUnsignedInteger,
+  fromHex,
+  persistentCommit,
+  toHex,
+} from '@midnight-ntwrk/compact-runtime';
+import { FetchZkConfigProvider } from '@midnight-ntwrk/midnight-js-fetch-zk-config-provider';
+import { httpClientProofProvider } from '@midnight-ntwrk/midnight-js-http-client-proof-provider';
+import { indexerPublicDataProvider } from '@midnight-ntwrk/midnight-js-indexer-public-data-provider';
+import { CompiledContract } from '@midnight-ntwrk/compact-js';
+import {
+  Contract as FocusStakeContract,
+  ledger as focusStakeLedger,
+} from '../contracts/managed/staking/contract/index.js';
 
 // ─── Configuration ───────────────────────────────────────────────────────────
 
-/** Midnight local development endpoints (matching docker-compose.yml). */
-const MIDNIGHT_CONFIG = {
-  nodeUrl:        'ws://localhost:9944',    // Midnight node WebSocket
-  indexerUrl:     'http://localhost:8088',  // Indexer GraphQL endpoint
-  proofServerUrl: 'http://localhost:6300',  // Proof server REST endpoint
-  networkId:      'undeployed',             // local dev network identifier
+const DEFAULT_CONFIG = {
+  contractAddress: 'd4e314e2dac3ddd4600c752858739a0ba7ff4f9224e84c2e31f78906fe87a464',
+  networkId: 'preprod',
+  indexerUri: 'https://indexer.preprod.midnight.network/api/v4/graphql',
+  indexerWsUri: 'wss://indexer-ws.preprod.midnight.network/api/v4/graphql',
+  zkConfigBaseURL: 'http://localhost:3000/managed',
+  proverServerUri: 'http://localhost:6300',
 };
 
-/**
- * Contract deployment address — populated after deploy() or loaded from
- * local storage for persistence across page reloads.
- * @type {string|null}
- */
-let contractAddress = localStorage.getItem('focusstake_contract_address') || null;
+/** Reads runtime configuration, preferring window.FOCUSSTAKE_CONFIG. */
+function readConfig() {
+  if (typeof window !== 'undefined' && window.FOCUSSTAKE_CONFIG) {
+    return { ...DEFAULT_CONFIG, ...window.FOCUSSTAKE_CONFIG };
+  }
+  return { ...DEFAULT_CONFIG };
+}
+
+// ─── Module state ────────────────────────────────────────────────────────────
+
+let config = readConfig();
+let connectedAPI = null;        // WalletConnectedAPI from the Lace extension
+let configuration = null;       // wallet-provided { indexerUri, indexerWsUri, ... }
+let providers = null;           // MidnightProviders bundle
+let contract = null;            // found/deployed contract handle (callTx interface)
+let currentSecret = null;       // active stake secret (hex, no 0x prefix)
+let privateStateId = null;      // PS id scoped per wallet address
+let publicDataProvider = null;  // lazily created indexer public data provider
+
+// ─── Storage-backed private state provider ───────────────────────────────────
+
+/** Simple key/value abstraction over localStorage (Map fallback outside browsers). */
+function createStorage() {
+  if (typeof localStorage !== 'undefined') {
+    return {
+      getItem: (key) => localStorage.getItem(key),
+      setItem: (key, value) => localStorage.setItem(key, value),
+      removeItem: (key) => localStorage.removeItem(key),
+      keys: () => Object.keys(localStorage),
+    };
+  }
+  const map = new Map();
+  return {
+    getItem: (key) => (map.has(key) ? map.get(key) : null),
+    setItem: (key, value) => map.set(key, value),
+    removeItem: (key) => map.delete(key),
+    keys: () => [...map.keys()],
+  };
+}
+
+const storage = createStorage();
+const STORAGE_PREFIX = 'focusstake';
 
 /**
- * Connected wallet provider instance.
- * @type {object|null}
+ * localStorage-backed PrivateStateProvider implementing the full
+ * @midnight-ntwrk/midnight-js-types interface. Private states are keyed by
+ * contract address for namespace isolation; the stake secret is stored in
+ * plain hex because compact-runtime's fromHex expects a bare hex string.
  */
-let walletProvider = null;
+class LocalStoragePrivateStateProvider {
+  constructor() {
+    this.contractAddress = null;
+  }
+
+  setContractAddress(address) {
+    this.contractAddress = address;
+  }
+
+  #stateKey(privateStateId) {
+    if (!this.contractAddress) {
+      throw new Error('PrivateStateProvider.setContractAddress() must be called first.');
+    }
+    return `${STORAGE_PREFIX}.ps.${this.contractAddress}.${privateStateId}`;
+  }
+
+  #signingKeyKey(address) {
+    return `${STORAGE_PREFIX}.sk.${address}`;
+  }
+
+  async get(privateStateId) {
+    return storage.getItem(this.#stateKey(privateStateId));
+  }
+
+  async set(privateStateId, state) {
+    storage.setItem(this.#stateKey(privateStateId), state);
+  }
+
+  async remove(privateStateId) {
+    storage.removeItem(this.#stateKey(privateStateId));
+  }
+
+  async clear() {
+    for (const key of storage.keys()) {
+      if (key.startsWith(`${STORAGE_PREFIX}.ps.`)) storage.removeItem(key);
+    }
+  }
+
+  async setSigningKey(address, signingKey) {
+    storage.setItem(this.#signingKeyKey(address), signingKey);
+  }
+
+  async getSigningKey(address) {
+    return storage.getItem(this.#signingKeyKey(address));
+  }
+
+  async removeSigningKey(address) {
+    storage.removeItem(this.#signingKeyKey(address));
+  }
+
+  async clearSigningKeys() {
+    for (const key of storage.keys()) {
+      if (key.startsWith(`${STORAGE_PREFIX}.sk.`)) storage.removeItem(key);
+    }
+  }
+
+  async exportPrivateStates() {
+    throw new Error('Private state export is not supported in the FocusStake demo.');
+  }
+
+  async importPrivateStates() {
+    throw new Error('Private state import is not supported in the FocusStake demo.');
+  }
+
+  async exportSigningKeys() {
+    throw new Error('Signing key export is not supported in the FocusStake demo.');
+  }
+
+  async importSigningKeys() {
+    throw new Error('Signing key import is not supported in the FocusStake demo.');
+  }
+}
+
+const privateStateProvider = new LocalStoragePrivateStateProvider();
+
+// ─── Compiled contract ───────────────────────────────────────────────────────
+
+/**
+ * The FocusStake contract with its single private witness wired up.
+ *
+ * The stake secret is the contract's private state (PS). The witness takes the
+ * stored secret string and also exposes the 32 raw bytes the Compact circuits
+ * expect from `persistentCommit`.
+ */
+function compiledContract() {
+  return CompiledContract.make('focusstake', FocusStakeContract).pipe(
+    CompiledContract.withWitnesses({
+      stakeSecret: (context) => [context.privateState, fromHex(context.privateState)],
+    }),
+  );
+}
+
+/** Persistent commit input type for position IDs (Uint<64> = 8 bytes). */
+const UINT64 = new CompactTypeUnsignedInteger(18446744073709551615n, 8);
+
+/** Recomputes the on-chain position commitment key. */
+function positionKey(positionId, secretHex) {
+  return persistentCommit(UINT64, BigInt(positionId), fromHex(secretHex));
+}
+
+// ─── Small helpers ───────────────────────────────────────────────────────────
+
+/** Strips a 0x prefix and validates a 32-byte hex stake secret. */
+function normalizeSecret(secret) {
+  let hex = String(secret).trim().toLowerCase();
+  if (hex.startsWith('0x')) hex = hex.slice(2);
+  if (!/^[0-9a-f]{64}$/.test(hex)) {
+    throw new Error('Stake secret must be a 32-byte hex value (64 hex characters).');
+  }
+  return hex;
+}
+
+/** Generates a fresh 32-byte stake secret as bare hex. */
+function generateStakeSecret() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Friendly guard used by every wallet-dependent operation. */
+function ensureConnected() {
+  if (!connectedAPI || !providers || !contract) {
+    throw new Error('Connect your Midnight Lace wallet first.');
+  }
+}
+
+/** Returns the public data provider, creating it lazily from the indexer. */
+function getPublicDataProvider() {
+  if (publicDataProvider) return publicDataProvider;
+  publicDataProvider = indexerPublicDataProvider(
+    configuration?.indexerUri ?? config.indexerUri,
+    configuration?.indexerWsUri ?? config.indexerWsUri,
+    typeof WebSocket !== 'undefined' ? WebSocket : undefined,
+  );
+  return publicDataProvider;
+}
+
+/** Latest finalized block timestamp in seconds (v4 indexer returns ms). */
+async function getLatestBlockSeconds() {
+  const indexerUri = configuration?.indexerUri ?? config.indexerUri;
+  const res = await fetch(indexerUri, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query: '{ block { height timestamp } }' }),
+  });
+  if (!res.ok) {
+    throw new Error(`Indexer request failed with status ${res.status}.`);
+  }
+  const json = await res.json();
+  const timestamp = json?.data?.block?.timestamp;
+  if (typeof timestamp !== 'number') {
+    throw new Error('Indexer returned no block timestamp — is the indexer reachable?');
+  }
+  return BigInt(Math.floor(timestamp / 1000));
+}
+
+/** Reads the current public ledger state (totalStaked, rate, positions). */
+async function readLedger() {
+  const { contractState } = await contracts.getPublicStates(
+    getPublicDataProvider(),
+    config.contractAddress,
+  );
+  return focusStakeLedger(contractState.data);
+}
 
 // ─── Wallet ──────────────────────────────────────────────────────────────────
 
 /**
- * Connects to the user's Midnight Lace wallet.
+ * Connects the Midnight Lace wallet extension and joins the deployed contract.
  *
  * @returns {Promise<{ address: string, publicKey: string }>}
- *   The connected wallet's display address and coin public key.
- *
- * TODO: Replace stub with real SDK call:
- * ```js
- * const laceProvider = await createMidnightLaceProvider(window.midnight);
- * walletProvider = laceProvider;
- * const state = await laceProvider.state();
- * return { address: state.address, publicKey: state.coinPublicKey };
- * ```
  */
 async function connectWallet() {
-  console.log('[client] connectWallet() called');
+  if (typeof window === 'undefined' || !window.midnight) {
+    throw new Error(
+      'Midnight Lace wallet extension not found. Install it, enable it for this site, then reload.',
+    );
+  }
 
-  // STUB: simulate a 1.2 s wallet handshake
-  await delay(1200);
+  const initialAPI = window.midnight;
+  connectedAPI = await initialAPI.connect(config.networkId);
 
-  // STUB: return a fake wallet address
-  const fakeAddress = 'mnx1' + randomHex(4) + '…' + randomHex(4);
-  console.log('[client] STUB wallet connected:', fakeAddress);
-  return { address: fakeAddress, publicKey: '0x' + randomHex(32) };
+  configuration = await connectedAPI.getConfiguration();
+
+  const status = await connectedAPI.getConnectionStatus();
+  if (
+    status.status !== 'connected' ||
+    String(status.networkId).toLowerCase() !== config.networkId.toLowerCase()
+  ) {
+    throw new Error(
+      `Connected to network '${status.networkId}' but FocusStake requires '${config.networkId}' (Midnight Preprod).`,
+    );
+  }
+  networkId.setNetworkId(config.networkId);
+
+  const { shieldedAddress, shieldedCoinPublicKey, shieldedEncryptionPublicKey } =
+    await connectedAPI.getShieldedAddresses();
+
+  const zkConfigProvider = new FetchZkConfigProvider(config.zkConfigBaseURL);
+
+  providers = {
+    privateStateProvider,
+    publicDataProvider: getPublicDataProvider(),
+    zkConfigProvider,
+    proofProvider: httpClientProofProvider(config.proverServerUri, zkConfigProvider),
+    walletProvider: {
+      getCoinPublicKey: async () => shieldedCoinPublicKey,
+      getEncryptionPublicKey: async () => shieldedEncryptionPublicKey,
+      balanceTx: async (tx) => {
+        const received = await connectedAPI.balanceUnsealedTransaction(toHex(tx.serialize()));
+        return Transaction.deserialize('signature', 'proof', 'binding', fromHex(received.tx));
+      },
+    },
+    midnightProvider: {
+      submitTx: async (tx) => {
+        await connectedAPI.submitTransaction(toHex(tx.serialize()));
+        return tx.identifiers()[0];
+      },
+    },
+  };
+
+  // Ensure a stake secret exists for this wallet + contract and store it as PS.
+  privateStateId = `focusstake:stakeSecret:${shieldedAddress}`;
+  const existing = await privateStateProvider.get(privateStateId);
+  currentSecret = existing ?? generateStakeSecret();
+  await privateStateProvider.set(privateStateId, currentSecret);
+
+  contract = await contracts.findDeployedContract(providers, {
+    contractAddress: config.contractAddress,
+    compiledContract: compiledContract(),
+    privateStateId,
+    initialPrivateState: currentSecret,
+  });
+
+  return { address: shieldedAddress, publicKey: shieldedCoinPublicKey };
 }
 
-/**
- * Disconnects the active wallet provider.
- *
- * TODO: Replace stub with real SDK call:
- * ```js
- * await walletProvider?.disconnect();
- * walletProvider = null;
- * ```
- */
+/** Disconnects the wallet (local secret + private state are kept). */
 async function disconnectWallet() {
-  console.log('[client] disconnectWallet() called');
-
-  // STUB
-  walletProvider = null;
-  await delay(300);
+  contract = null;
+  providers = null;
+  connectedAPI = null;
+  configuration = null;
 }
 
-// ─── Contract Deployment ─────────────────────────────────────────────────────
+// ─── Contract deployment ─────────────────────────────────────────────────────
 
 /**
- * Deploys the FocusStake staking contract to the local Midnight network.
+ * Deploys the FocusStake contract to the connected network (owner-only flow).
  *
- * @param {number} initialRateBps  - Initial annual reward rate in basis points.
- *                                   e.g. 500 = 5.00%
- * @returns {Promise<string>}        The deployed contract address.
- *
- * TODO: Replace stub with real SDK call:
- * ```js
- * const providers = buildMidnightProviders(MIDNIGHT_CONFIG, walletProvider);
- * const contract  = await deployContract(providers, 'staking', { initialRateBps });
- * contractAddress = contract.deployTxData.public.contractAddress;
- * localStorage.setItem('focusstake_contract_address', contractAddress);
- * return contractAddress;
- * ```
+ * @param {object} [options]
+ * @param {number} [options.initialRateBps=500]  Initial reward rate in bps.
+ * @returns {Promise<string>} The deployed contract address.
  */
-async function deployContract(initialRateBps = 500) {
-  console.log('[client] deployContract() called, rateBps =', initialRateBps);
-
-  // STUB: simulate proof + tx time
-  await delay(2000);
-
-  contractAddress = '0x' + randomHex(32);
-  localStorage.setItem('focusstake_contract_address', contractAddress);
-
-  console.log('[client] STUB contract deployed at:', contractAddress);
-  return contractAddress;
+async function deployContract({ initialRateBps = 500 } = {}) {
+  ensureConnected();
+  const deployed = await contracts.deployContract(providers, {
+    compiledContract: compiledContract(),
+    args: [BigInt(initialRateBps)],
+    privateStateId,
+    initialPrivateState: currentSecret,
+  });
+  config = { ...config, contractAddress: deployed.deployTxData.public.contractAddress };
+  return config.contractAddress;
 }
 
-// ─── Circuit Wrappers ─────────────────────────────────────────────────────────
+// ─── Circuit wrappers ────────────────────────────────────────────────────────
 
 /**
- * Calls the `stake` circuit on the FocusStake contract.
- *
- * Locks `principal` NIGHT tokens for `durationSeconds` seconds.
- * Ownership is bound to the private `stakeSecret` via a ZK commitment.
+ * Calls the `stake` circuit: locks `principal` for `durationSeconds`.
  *
  * @param {object} params
- * @param {number}  params.positionId        - Unique position identifier.
- * @param {bigint}  params.principal         - Amount to stake in NIGHT (as BigInt).
- * @param {number}  params.durationSeconds   - Lock duration in seconds.
- * @param {string}  params.stakeSecret       - 0x-prefixed 32-byte hex secret.
- *
+ * @param {number|bigint} params.positionId
+ * @param {bigint} params.principal
+ * @param {bigint|number} params.durationSeconds
  * @returns {Promise<{ txHash: string, newTotalStaked: bigint }>}
- *
- * TODO: Replace stub with real SDK call:
- * ```js
- * const providers  = buildMidnightProviders(MIDNIGHT_CONFIG, walletProvider);
- * const contract   = await findDeployedContract(providers, contractAddress, 'staking');
- * const now        = BigInt(Math.floor(Date.now() / 1000));
- * const result     = await contract.callTx.stake(
- *   BigInt(params.positionId),
- *   params.principal,
- *   BigInt(params.durationSeconds),
- *   now,
- * );
- * return {
- *   txHash: result.txHash,
- *   newTotalStaked: result.public.totalStaked,
- * };
- * ```
  */
-async function stake({ positionId, principal, durationSeconds, stakeSecret }) {
-  console.log('[client] stake() called', { positionId, principal, durationSeconds });
-
-  // STUB: simulate proof generation + tx
-  await delay(2500);
-
-  const fakeTxHash = '0x' + randomHex(32);
-  console.log('[client] STUB stake tx:', fakeTxHash);
-
-  return { txHash: fakeTxHash, newTotalStaked: BigInt(principal) };
+async function stake({ positionId, principal, durationSeconds }) {
+  ensureConnected();
+  const now = await getLatestBlockSeconds();
+  const result = await contract.callTx.stake(
+    BigInt(positionId),
+    BigInt(principal),
+    BigInt(durationSeconds),
+    now,
+  );
+  return {
+    txHash: result.public.txHash,
+    newTotalStaked: focusStakeLedger(result.public.nextContractState.data).totalStaked,
+  };
 }
 
 /**
- * Calls the `withdraw` circuit on the FocusStake contract.
+ * Calls the `withdraw` circuit: proves ownership with the stake secret and
+ * withdraws principal + accrued rewards.
  *
- * Proves ownership in zero knowledge using the private stakeSecret,
- * then withdraws principal + computed reward.
+ * The caller-supplied stakeSecret is used to recompute the position key, so a
+ * secret saved from another browser session can be used here.
  *
  * @param {object} params
- * @param {number}  params.positionId        - Position to withdraw.
- * @param {bigint}  params.principal         - Staked principal (must match commitment).
- * @param {string}  params.stakeSecret       - 0x-prefixed 32-byte hex secret.
- *
+ * @param {number|bigint} params.positionId
+ * @param {bigint} params.principal
+ * @param {string} params.stakeSecret  - 0x-prefixed or bare 32-byte hex secret.
  * @returns {Promise<{ txHash: string, payout: bigint, newTotalStaked: bigint }>}
- *
- * TODO: Replace stub with real SDK call:
- * ```js
- * // Compute reward quotient + remainder (no division in Compact)
- * const now      = BigInt(Math.floor(Date.now() / 1000));
- * const rateBps  = await contract.query.rewardRateBps();
- * const pos      = await contract.query.positions(positionKey);
- * const elapsed  = now - pos.startTime;
- * const divisor  = 315360000000n;
- * const dividend = params.principal * rateBps * elapsed;
- * const quotient = dividend / divisor;
- * const remainder = dividend % divisor;
- *
- * const result = await contract.callTx.withdraw(
- *   BigInt(params.positionId),
- *   params.principal,
- *   now,
- *   quotient,
- *   remainder,
- * );
- * return {
- *   txHash: result.txHash,
- *   payout: params.principal + quotient,
- *   newTotalStaked: result.public.totalStaked,
- * };
- * ```
  */
 async function withdraw({ positionId, principal, stakeSecret }) {
-  console.log('[client] withdraw() called', { positionId, principal });
+  ensureConnected();
 
-  // STUB: simulate ZK proof + tx
-  await delay(3000);
+  const secret = normalizeSecret(stakeSecret);
+  if (secret !== currentSecret) {
+    currentSecret = secret;
+    await privateStateProvider.set(privateStateId, secret);
+  }
 
-  const fakeReward  = principal / 20n;   // ~ 5% for demo
-  const fakePayout  = principal + fakeReward;
-  const fakeTxHash  = '0x' + randomHex(32);
+  const ledger = await readLedger();
+  const key = positionKey(positionId, secret);
+  if (!ledger.positions.member(key)) {
+    throw new Error('No active position matches this Position ID + secret combination.');
+  }
 
-  console.log('[client] STUB withdraw tx:', fakeTxHash, 'payout:', fakePayout);
+  const position = ledger.positions.lookup(key);
+  const now = await getLatestBlockSeconds();
 
-  return { txHash: fakeTxHash, payout: fakePayout, newTotalStaked: 0n };
+  if (now < position.startTime + position.duration) {
+    const remaining = Number(position.startTime + position.duration - now);
+    throw new Error(`This position is still locked — withdraw in ~${remaining} seconds.`);
+  }
+
+  // reward = principal × rateBps × elapsed / (10000 × secondsPerYear)
+  const elapsed = now - position.startTime;
+  const divisor = 315360000000n; // 10000 × 31536000
+  const dividend = BigInt(principal) * ledger.rewardRateBps * elapsed;
+  const quotient = dividend / divisor;
+  const remainder = dividend % divisor;
+
+  const result = await contract.callTx.withdraw(
+    BigInt(positionId),
+    BigInt(principal),
+    now,
+    quotient,
+    remainder,
+  );
+
+  return {
+    txHash: result.public.txHash,
+    payout: BigInt(principal) + quotient,
+    newTotalStaked: focusStakeLedger(result.public.nextContractState.data).totalStaked,
+  };
 }
 
 /**
- * Calls the `fundRewards` circuit — owner only.
- *
- * Tops up the contract's reward reserve so it can pay future withdrawals.
- *
- * @param {bigint} amount - NIGHT to add to the reserve.
+ * Calls the `fundRewards` circuit (owner only) to top up the reward reserve.
+ * @param {bigint} amount
  * @returns {Promise<{ txHash: string, newTotalStaked: bigint }>}
- *
- * TODO: Replace stub with real SDK call:
- * ```js
- * const result = await contract.callTx.fundRewards(amount);
- * return { txHash: result.txHash, newTotalStaked: result.public.totalStaked };
- * ```
  */
 async function fundRewards(amount) {
-  console.log('[client] fundRewards() called, amount =', amount);
-
-  // STUB
-  await delay(1500);
-
-  const fakeTxHash = '0x' + randomHex(32);
-  console.log('[client] STUB fundRewards tx:', fakeTxHash);
-
-  return { txHash: fakeTxHash, newTotalStaked: amount };
+  ensureConnected();
+  const result = await contract.callTx.fundRewards(BigInt(amount));
+  return {
+    txHash: result.public.txHash,
+    newTotalStaked: focusStakeLedger(result.public.nextContractState.data).totalStaked,
+  };
 }
 
 /**
- * Calls the `setRewardRate` circuit — owner only.
- *
- * Updates the annual reward rate in basis points.
- *
- * @param {number} newRateBps - New rate, e.g. 700 = 7.00%
+ * Calls the `setRewardRate` circuit (owner only).
+ * @param {number|bigint} newRateBps
  * @returns {Promise<{ txHash: string }>}
- *
- * TODO: Replace stub with real SDK call:
- * ```js
- * const result = await contract.callTx.setRewardRate(newRateBps);
- * return { txHash: result.txHash };
- * ```
  */
 async function setRewardRate(newRateBps) {
-  console.log('[client] setRewardRate() called, newRateBps =', newRateBps);
-
-  // STUB
-  await delay(1200);
-
-  const fakeTxHash = '0x' + randomHex(32);
-  console.log('[client] STUB setRewardRate tx:', fakeTxHash);
-
-  return { txHash: fakeTxHash };
+  ensureConnected();
+  const result = await contract.callTx.setRewardRate(BigInt(newRateBps));
+  return { txHash: result.public.txHash };
 }
 
-// ─── Read helpers ─────────────────────────────────────────────────────────────
+// ─── Read helpers ────────────────────────────────────────────────────────────
 
 /**
- * Reads the current public ledger state from the indexer.
+ * Looks up an active position from the public ledger by position ID + secret.
+ * The principal is committed on-chain, so it is not returned.
  *
- * @returns {Promise<{ totalStaked: bigint, rewardRateBps: number }>}
- *
- * TODO: Replace stub with a real GraphQL query to the indexer:
- * ```js
- * const query = `
- *   query {
- *     contractState(address: "${contractAddress}") {
- *       totalStaked
- *       rewardRateBps
- *     }
- *   }
- * `;
- * const res = await fetch(MIDNIGHT_CONFIG.indexerUrl, {
- *   method: 'POST',
- *   headers: { 'Content-Type': 'application/json' },
- *   body: JSON.stringify({ query }),
- * });
- * const { data } = await res.json();
- * return {
- *   totalStaked:  BigInt(data.contractState.totalStaked),
- *   rewardRateBps: Number(data.contractState.rewardRateBps),
- * };
- * ```
+ * @param {object} params
+ * @param {number|bigint} params.positionId
+ * @param {string} params.stakeSecret
+ * @returns {Promise<{ startTime: bigint, duration: bigint } | null>}
+ */
+async function getPosition({ positionId, stakeSecret }) {
+  const secret = normalizeSecret(stakeSecret);
+  const ledger = await readLedger();
+  const key = positionKey(positionId, secret);
+  if (!ledger.positions.member(key)) return null;
+  const pos = ledger.positions.lookup(key);
+  return { startTime: pos.startTime, duration: pos.duration };
+}
+
+/**
+ * Reads the current public ledger state from the indexer (works pre-connect).
+ * @returns {Promise<{ totalStaked: bigint, rewardRateBps: number, positionCount: number }>}
  */
 async function queryContractState() {
-  console.log('[client] queryContractState() called');
-
-  // STUB
-  await delay(300);
-  return { totalStaked: 0n, rewardRateBps: 500 };
+  const ledger = await readLedger();
+  return {
+    totalStaked: ledger.totalStaked,
+    rewardRateBps: Number(ledger.rewardRateBps),
+    positionCount: Number(ledger.positions.size()),
+  };
 }
 
-// ─── Private helpers ──────────────────────────────────────────────────────────
-
-/**
- * Async delay.
- * @param {number} ms
- * @returns {Promise<void>}
- */
-function delay(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+/** Returns the active stake secret with a 0x prefix (for display). */
+function getStakeSecret() {
+  return currentSecret ? `0x${currentSecret}` : '';
 }
 
-/**
- * Returns a random lowercase hex string of `byteCount` bytes.
- * @param {number} byteCount
- * @returns {string}
- */
-function randomHex(byteCount) {
-  const arr = new Uint8Array(byteCount);
-  // In Node.js use crypto.getRandomValues; in browser also works
-  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
-    crypto.getRandomValues(arr);
-  } else {
-    // Fallback for older environments
-    for (let i = 0; i < byteCount; i++) arr[i] = Math.floor(Math.random() * 256);
+/** Generates a new stake secret and stores it as the contract private state. */
+async function regenerateStakeSecret() {
+  ensureConnected();
+  currentSecret = generateStakeSecret();
+  await privateStateProvider.set(privateStateId, currentSecret);
+  return getStakeSecret();
+}
+
+/** Checks whether the ZK proof server responds at the configured URL. */
+async function checkProofServerStatus() {
+  try {
+    const res = await fetch(config.proverServerUri, { method: 'GET' });
+    return res.ok;
+  } catch {
+    return false;
   }
-  return Array.from(arr).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-// ─── Exports ──────────────────────────────────────────────────────────────────
-// CommonJS export so this file can be require()'d from tests or a Node script.
-// The front-end (app.js) imports these via the window.MidnightClient namespace
-// when loaded as a plain <script> tag.
+/** The network ID FocusStake targets. */
+function getNetworkId() {
+  return config.networkId;
+}
 
-const MidnightClient = {
-  config:            MIDNIGHT_CONFIG,
+// ─── Exports ─────────────────────────────────────────────────────────────────
+
+export const MidnightClient = {
+  config: () => ({ ...config }),
+  networkId: getNetworkId,
   connectWallet,
   disconnectWallet,
   deployContract,
@@ -373,14 +546,8 @@ const MidnightClient = {
   fundRewards,
   setRewardRate,
   queryContractState,
+  getPosition,
+  getStakeSecret,
+  regenerateStakeSecret,
+  checkProofServerStatus,
 };
-
-// Browser global (for use from app.js without a bundler)
-if (typeof window !== 'undefined') {
-  window.MidnightClient = MidnightClient;
-}
-
-// Node.js / CommonJS export (for tests)
-if (typeof module !== 'undefined' && module.exports) {
-  module.exports = MidnightClient;
-}

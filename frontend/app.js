@@ -1,19 +1,17 @@
 /**
- * FocusStake — app.js
+ * FocusStake — frontend/app.js
  * =============================================================================
- * Front-end application logic for the FocusStake demo.
+ * Front-end application logic for the FocusStake demo (Vite bundle entry).
  *
- * This file is intentionally framework-free (vanilla JS) so it is easy to
- * follow during a live hackathon demo.  All blockchain calls are delegated to
- * src/client.js, which currently contains placeholder stubs — swap those stubs
- * for real Midnight SDK calls when you are ready for the real network.
+ * This is the vanilla-JS UI layer. All blockchain calls are delegated to
+ * src/client.js, which wraps the real Midnight SDK (@midnight-ntwrk/midnight-js).
  *
  * ARCHITECTURE OVERVIEW
  * ─────────────────────
  *  app (this file)
  *    │  manages: UI state, timer, reward maths, toast queue
  *    │
- *    └─► client.js  (Midnight SDK wrappers — currently stubs)
+ *    └─► client.js  (Midnight SDK wrappers — real network calls)
  *
  * STATE MODEL
  * ───────────
@@ -26,12 +24,14 @@
  *  state.sessionActive  {boolean}  timer is running
  *  state.sessionCompleted {boolean} timer reached zero
  *  state.demoMode       {boolean}  10-second timer for demo purposes
- *  state.totalStaked    {number}  running TVL shown in Pulse Grid
- *  state.positions      {number}  count of active positions
+ *  state.totalStaked    {number}  on-chain TVL shown in Pulse Grid
+ *  state.positions      {number}  on-chain count of active positions
  *  state.sessions       {number}  count of completed sessions
  *  state.rateBps        {number}  annual reward rate in basis points (500 = 5%)
  * =============================================================================
  */
+
+import { MidnightClient } from '../src/client.js';
 
 // ─── State ──────────────────────────────────────────────────────────────────
 
@@ -70,91 +70,107 @@ const RING_CIRCUMFERENCE = 552.92;
 
 /**
  * Called once the DOM is ready.
- * Generates a fresh stakeSecret and wires up the initial UI state.
+ * Seeds the Pulse Grid with real on-chain stats and wires up the UI.
  */
 function init() {
-  generateStakeSecret();
   updateRewardEstimate();
   updateTimerDisplay(timerSecondsLeft);
   updateStatCards();
+  refreshStats();
   console.log('[FocusStake] App initialised. State:', state);
 }
 
 // Run after DOM is fully parsed.
 document.addEventListener('DOMContentLoaded', init);
 
+// ─── On-chain stats ──────────────────────────────────────────────────────────
+
+/** Pulls the current public ledger state into the Pulse Grid. */
+async function refreshStats() {
+  try {
+    const s = await MidnightClient.queryContractState();
+    state.totalStaked = Number(s.totalStaked);
+    state.rateBps     = s.rewardRateBps;
+    state.positions   = s.positionCount;
+    updateStatCards();
+  } catch (err) {
+    // Indexer may be unreachable before connect — keep default zeros.
+    console.warn('[FocusStake] Could not refresh on-chain stats:', err.message);
+  }
+}
+
 // ─── Wallet connection ───────────────────────────────────────────────────────
 
 /**
- * Simulates connecting a Midnight wallet.
- * In production this calls client.connectWallet() which opens the
- * Midnight Lace wallet extension and returns a public key.
+ * Connects the Midnight Lace wallet and joins the deployed FocusStake contract.
  */
 async function connectWallet() {
-  // Show a loading state while "connecting"
   const btn = document.getElementById('btnConnect');
   btn.textContent = 'Connecting…';
-  btn.disabled = true;
+  btn.disabled    = true;
 
   try {
-    // ── Real SDK call would go here: ──────────────────────────────────────
-    // const address = await MidnightClient.connectWallet();
-    // ─────────────────────────────────────────────────────────────────────
+    const { address } = await MidnightClient.connectWallet();
 
-    // Simulate async wallet handshake (1.2 s)
-    await sleep(1200);
-
-    // Generate a plausible-looking demo address
-    state.walletAddress   = 'mnx1' + randomHex(4) + '…' + randomHex(4);
+    state.walletAddress   = address;
     state.walletConnected = true;
+    state.stakeSecret     = MidnightClient.getStakeSecret();
 
-    // Update UI
     document.getElementById('walletDisconnected').classList.add('hidden');
     document.getElementById('walletConnected').classList.remove('hidden');
-    document.getElementById('walletAddress').textContent = state.walletAddress;
+    document.getElementById('walletAddress').textContent = address;
 
-    // Unlock the stake button if inputs are already filled
+    const secretEl = document.getElementById('stakeSecretDisplay');
+    if (secretEl) secretEl.textContent = state.stakeSecret;
+
     checkStakeButtonState();
+    await refreshStats();
 
-    showToast('Wallet Connected', `Address: ${state.walletAddress}`, 'success');
+    const proofServerUp = await MidnightClient.checkProofServerStatus();
+    showToast('Wallet Connected', `Address: ${address}`, 'success');
+    if (!proofServerUp) {
+      showToast(
+        'Proof Server Unreachable',
+        'ZK proofs need the proof server at localhost:6300. Start it, then reload.',
+        'warning',
+        8000,
+      );
+    }
   } catch (err) {
-    showToast('Connection Failed', err.message || 'Could not connect wallet.', 'error');
+    showToast('Connection Failed', err.message || 'Could not connect wallet.', 'error', 8000);
   } finally {
     btn.textContent = 'Connect Wallet';
     btn.disabled    = false;
   }
 }
 
-/** Disconnect the wallet and reset wallet-dependent UI. */
-function disconnectWallet() {
+/** Disconnects the wallet and resets wallet-dependent UI. */
+async function disconnectWallet() {
+  await MidnightClient.disconnectWallet();
+
   state.walletAddress   = null;
   state.walletConnected = false;
 
   document.getElementById('walletConnected').classList.add('hidden');
   document.getElementById('walletDisconnected').classList.remove('hidden');
 
-  // Disable stake button
-  document.getElementById('btnStake').disabled = true;
+  // Disable stake + timer buttons
+  document.getElementById('btnStake').disabled      = true;
+  document.getElementById('btnStartTimer').disabled = true;
 
   showToast('Wallet Disconnected', 'You have disconnected your wallet.', 'info');
 }
 
 // ─── Input handlers ──────────────────────────────────────────────────────────
 
-/**
- * Called whenever the amount input changes.
- * @param {string} value - Raw input value from the DOM.
- */
+/** Called whenever the amount input changes. */
 function onAmountChange(value) {
   state.amount = Math.max(0, Number(value) || 0);
   updateRewardEstimate();
   checkStakeButtonState();
 }
 
-/**
- * Called whenever the duration input changes.
- * @param {string} value - Raw input value from the DOM.
- */
+/** Called whenever the duration input changes. */
 function onDurationChange(value) {
   state.durationDays = Math.max(0, Number(value) || 0);
   updateRewardEstimate();
@@ -162,24 +178,27 @@ function onDurationChange(value) {
 }
 
 /**
- * Generates a new random 32-byte stake secret and updates the display.
- * The secret is a hex string — in production it would be stored securely
- * by the user (e.g., copied to a password manager).
+ * Regenerates the stake secret (also updates the contract private state).
+ * Warns first: regenerating orphans any existing positions, so the old
+ * secret must be kept to withdraw them.
  */
-function regenerateSecret() {
-  generateStakeSecret();
-  showToast('New Secret Generated', 'Save this secret — you need it to withdraw.', 'warning');
-}
-
-/** Internal helper: generate the secret and update state + display. */
-function generateStakeSecret() {
-  // Generate 32 random bytes → hex string
-  const bytes  = new Uint8Array(32);
-  crypto.getRandomValues(bytes);
-  state.stakeSecret = '0x' + Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
-
-  const el = document.getElementById('stakeSecretDisplay');
-  if (el) el.textContent = state.stakeSecret;
+async function regenerateSecret() {
+  try {
+    if (state.positions > 0) {
+      showToast(
+        'Positions Active',
+        'Regenerating the secret orphans existing positions — keep the old secret to withdraw them.',
+        'warning',
+        8000,
+      );
+    }
+    state.stakeSecret = await MidnightClient.regenerateStakeSecret();
+    const el = document.getElementById('stakeSecretDisplay');
+    if (el) el.textContent = state.stakeSecret;
+    showToast('New Secret Generated', 'Save this secret — you need it to withdraw.', 'warning');
+  } catch (err) {
+    showToast('Error', err.message || 'Could not regenerate secret.', 'error');
+  }
 }
 
 // ─── Reward estimation ───────────────────────────────────────────────────────
@@ -221,56 +240,44 @@ function checkStakeButtonState() {
     state.amount > 0 &&
     state.durationDays > 0;
 
-  document.getElementById('btnStake').disabled    = !valid;
-  document.getElementById('btnStartTimer').disabled = !valid;
+  document.getElementById('btnStake').disabled       = !valid;
+  document.getElementById('btnStartTimer').disabled  = !valid;
 }
 
 /**
- * Main stake flow.
- * Simulates the full lifecycle: validation → proof generation → tx submission.
+ * Main stake flow — calls the real `stake` circuit via the Midnight SDK,
+ * generating a ZK proof (proof server :6300) and submitting the transaction.
  */
 async function stakeTokens() {
-  // Guard: must have a session completed to stake (after timer demo, or skip)
-  // For the demo we allow staking before the timer to let presenters show the
-  // full flow without waiting — the timer then acts as a "session proof".
-
   const btn = document.getElementById('btnStake');
   btn.disabled    = true;
   btn.textContent = 'Generating proof…';
 
   try {
-    // Step 1 — Simulate proof generation (Midnight's proof server at :6300)
     showToast('Proof Generation', 'Building ZK commitment for your position…', 'info');
-    await sleep(1500);
+
+    const result = await MidnightClient.stake({
+      positionId:      state.positionId + 1,
+      principal:       BigInt(state.amount),
+      durationSeconds: BigInt(state.durationDays * 86400),
+      stakeSecret:     state.stakeSecret,
+    });
 
     btn.textContent = 'Submitting transaction…';
 
-    // Step 2 — Simulate tx submission (Midnight node at :9944)
-    showToast('Transaction', 'Submitting stake transaction to Midnight node…', 'info');
-    await sleep(1200);
-
-    // ── Real SDK call would go here: ──────────────────────────────────────
-    // const result = await MidnightClient.stake(
-    //   state.positionId,
-    //   BigInt(state.amount),
-    //   BigInt(state.durationDays * 86400),  // seconds
-    //   state.stakeSecret,
-    // );
-    // ─────────────────────────────────────────────────────────────────────
-
-    // Step 3 — Update local state
+    // Update local state from the on-chain result
     state.positionId   += 1;
-    state.totalStaked  += state.amount;
-    state.positions    += 1;
+    state.totalStaked   = Number(result.newTotalStaked);
 
     // Enable the timer now that a stake is active
     document.getElementById('btnStartTimer').disabled = false;
 
     // Pre-fill the withdraw form with current position details
-    document.getElementById('withdrawPositionId').value = state.positionId;
-    document.getElementById('withdrawSecret').value     = state.stakeSecret;
+    document.getElementById('withdrawPositionId').value    = state.positionId;
+    document.getElementById('withdrawPrincipal').value     = state.amount;
+    document.getElementById('withdrawSecret').value        = state.stakeSecret;
 
-    updateStatCards();
+    await refreshStats();
 
     showToast(
       'Stake Confirmed! 🎉',
@@ -281,7 +288,7 @@ async function stakeTokens() {
 
     btn.textContent = '✓ Staked — Start Timer';
   } catch (err) {
-    showToast('Stake Failed', err.message || 'Transaction was rejected.', 'error');
+    showToast('Stake Failed', err.message || 'Transaction was rejected.', 'error', 8000);
     btn.disabled    = false;
     btn.textContent = 'Lock Tokens & Start Session';
   }
@@ -310,7 +317,7 @@ function toggleDemoMode(enabled) {
 function startTimer() {
   if (state.sessionActive) return;   // already running
 
-  state.sessionActive   = true;
+  state.sessionActive    = true;
   state.sessionCompleted = false;
 
   // Update session badge
@@ -409,7 +416,7 @@ function completeSession() {
   const panel = document.getElementById('withdrawPanel');
   if (panel) panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
 
-  showToast('Ready to Withdraw', 'Fill in your Position ID and Secret below.', 'info');
+  showToast('Ready to Withdraw', 'Fill in your Position ID, Principal and Secret below.', 'info');
 }
 
 /** Updates the MM:SS display inside the ring. */
@@ -422,8 +429,6 @@ function updateTimerDisplay(secondsLeft) {
 /**
  * Updates the SVG ring progress arc.
  * stroke-dashoffset = circumference × (1 - progress)
- * @param {number} left    - Seconds remaining.
- * @param {number} total   - Total seconds in this session.
  */
 function updateRing(left, total) {
   const progress = total > 0 ? left / total : 0;
@@ -435,16 +440,15 @@ function updateRing(left, total) {
 // ─── Withdraw flow ───────────────────────────────────────────────────────────
 
 /**
- * Simulates the private withdrawal flow.
- *
- * In production this calls client.withdraw() which:
- *  1. Reads positionId + secret from the form.
- *  2. Computes rewardQuotient + rewardRemainder.
- *  3. Submits a ZK proof to the Midnight proof server (:6300).
- *  4. Sends the transaction to the Midnight node (:9944).
+ * Private withdrawal flow backed by the real `withdraw` circuit:
+ *  1. Reads position ID + principal + secret from the form.
+ *  2. Recomputes the on-chain commitment to check lock period + ownership.
+ *  3. Submits a ZK proof (proof server :6300).
+ *  4. Sends the transaction to the Midnight node.
  */
 async function withdrawTokens() {
   const positionId = Number(document.getElementById('withdrawPositionId').value);
+  const principal  = BigInt(Number(document.getElementById('withdrawPrincipal').value) || 0);
   const secret     = document.getElementById('withdrawSecret').value.trim();
 
   // Basic validation
@@ -452,8 +456,12 @@ async function withdrawTokens() {
     showToast('Invalid Input', 'Please enter a valid Position ID.', 'error');
     return;
   }
-  if (!secret || !secret.startsWith('0x')) {
-    showToast('Invalid Secret', 'Please enter your 0x-prefixed stake secret.', 'error');
+  if (principal <= 0n) {
+    showToast('Invalid Input', 'Please enter the principal you staked.', 'error');
+    return;
+  }
+  if (!secret) {
+    showToast('Invalid Input', 'Please enter your stake secret.', 'error');
     return;
   }
 
@@ -462,75 +470,55 @@ async function withdrawTokens() {
   btn.textContent = 'Verifying…';
 
   try {
-    // ── Step 1: Lock period check ────────────────────────────────────────
-    await sleep(600);
-    setStatusBadge('badgeLockElapsed', state.sessionCompleted ? 'ok' : 'fail',
-      state.sessionCompleted ? '✓ Elapsed' : '✗ Locked');
+    // ── Step 1: Lock period check (real on-chain position) ────────────────
+    setStatusBadge('badgeLockElapsed', '', 'Checking…');
+    setStatusBadge('badgeOwnership',   '', 'Pending');
+    setStatusBadge('badgeBalance',     '', 'Pending');
 
-    if (!state.sessionCompleted) {
-      showToast('Still Locked', 'Complete your focus session first.', 'warning');
+    const pos  = await MidnightClient.getPosition({ positionId, stakeSecret: secret });
+    const now  = Math.floor(Date.now() / 1000);
+    const lockElapsed = pos !== null && now >= Number(pos.startTime) + Number(pos.duration);
+
+    setStatusBadge('badgeLockElapsed', lockElapsed ? 'ok' : 'fail',
+      lockElapsed ? '✓ Elapsed' : '✗ Locked');
+
+    if (!lockElapsed) {
+      showToast('Still Locked', 'The on-chain lock period has not elapsed yet.', 'warning');
       btn.disabled    = false;
       btn.textContent = 'Withdraw Principal + Rewards';
       return;
     }
 
-    // ── Step 2: ZK ownership proof ───────────────────────────────────────
+    // ── Step 2: Ownership proof (secret recomputes the commitment) ────────
+    setStatusBadge('badgeOwnership', pos ? 'ok' : 'fail',
+      pos ? '✓ Commitment matches' : '✗ No position');
+
+    if (!pos) {
+      showToast('Proof Failed', 'Secret does not match any committed stake.', 'error');
+      btn.disabled    = false;
+      btn.textContent = 'Withdraw Principal + Rewards';
+      return;
+    }
+
+    // ── Step 3: Build + submit the real ZK withdrawal ─────────────────────
     btn.textContent = 'Building ZK proof…';
     showToast('ZK Proof', 'Re-deriving position commitment from your secret…', 'info');
-    await sleep(1800);
 
-    // Check that the secret matches the one stored for this demo session
-    const secretMatches = secret === state.stakeSecret;
-    setStatusBadge('badgeOwnership', secretMatches ? 'ok' : 'fail',
-      secretMatches ? '✓ Verified' : '✗ Failed');
+    const result = await MidnightClient.withdraw({
+      positionId,
+      principal,
+      stakeSecret: secret,
+    });
 
-    if (!secretMatches) {
-      showToast('Proof Failed', 'Secret does not match the committed stake.', 'error');
-      btn.disabled    = false;
-      btn.textContent = 'Withdraw Principal + Rewards';
-      return;
-    }
+    // ── Step 4: On-chain inclusion confirmed ──────────────────────────────
+    setStatusBadge('badgeBalance', 'ok', '✓ Verified on-chain');
 
-    // ── Step 3: Balance check ────────────────────────────────────────────
-    const { amount, durationDays, rateBps } = state;
-    const reward = (amount * rateBps * durationDays) / (10000 * 365);
-    const payout = amount + reward;
-
-    const hasBalance = state.totalStaked >= payout;
-    setStatusBadge('badgeBalance', hasBalance ? 'ok' : 'fail',
-      hasBalance ? '✓ Sufficient' : '✗ Insufficient');
-
-    if (!hasBalance) {
-      showToast('Insufficient Balance', 'Contract does not hold enough NIGHT.', 'error');
-      btn.disabled    = false;
-      btn.textContent = 'Withdraw Principal + Rewards';
-      return;
-    }
-
-    // ── Step 4: Submit transaction ───────────────────────────────────────
-    btn.textContent = 'Submitting…';
-    showToast('Withdrawal TX', 'Submitting withdrawal transaction…', 'info');
-    await sleep(1400);
-
-    // ── Real SDK call would go here: ──────────────────────────────────────
-    // const result = await MidnightClient.withdraw(
-    //   positionId,
-    //   BigInt(amount),
-    //   rewardQuotient,
-    //   rewardRemainder,
-    //   secret,
-    // );
-    // ─────────────────────────────────────────────────────────────────────
-
-    // Update local state
-    state.totalStaked  = Math.max(0, state.totalStaked - payout);
-    state.positions    = Math.max(0, state.positions - 1);
-
-    updateStatCards();
+    const reward = result.payout - principal;
+    await refreshStats();
 
     showToast(
       'Withdrawal Successful! 💰',
-      `Received ${fmt(payout)} NIGHT (${fmt(amount)} principal + ${fmt(reward)} reward).`,
+      `Received ${fmt(Number(result.payout))} NIGHT (${fmt(Number(principal))} principal + ${fmt(Number(reward))} reward).`,
       'success',
       8000,
     );
@@ -538,10 +526,12 @@ async function withdrawTokens() {
     btn.textContent = '✓ Withdrawn';
     // Reset withdraw form
     document.getElementById('withdrawPositionId').value = '';
+    document.getElementById('withdrawPrincipal').value  = '';
     document.getElementById('withdrawSecret').value     = '';
 
   } catch (err) {
-    showToast('Withdrawal Failed', err.message || 'Unknown error.', 'error');
+    setStatusBadge('badgeBalance', 'fail', '✗ Failed');
+    showToast('Withdrawal Failed', err.message || 'Unknown error.', 'error', 8000);
     btn.disabled    = false;
     btn.textContent = 'Withdraw Principal + Rewards';
   }
@@ -608,8 +598,6 @@ function setText(id, text) {
 
 /**
  * Updates the session badge text and modifier class.
- * @param {string} id
- * @param {string} text
  * @param {'idle'|'active'|'complete'} modifier
  */
 function setBadge(id, text, modifier) {
@@ -621,9 +609,7 @@ function setBadge(id, text, modifier) {
 
 /**
  * Updates a withdraw-status badge by id.
- * @param {string} id
  * @param {'ok'|'fail'|''} variant
- * @param {string} text
  */
 function setStatusBadge(id, variant, text) {
   const el = document.getElementById(id);
@@ -635,8 +621,6 @@ function setStatusBadge(id, variant, text) {
 /**
  * Formats a number to a maximum of 4 significant decimal places.
  * e.g. 3.14159 → "3.1416", 100 → "100"
- * @param {number} n
- * @returns {string}
  */
 function fmt(n) {
   if (!isFinite(n) || isNaN(n)) return '0';
@@ -645,29 +629,7 @@ function fmt(n) {
 }
 
 /**
- * Returns a random lowercase hex string of the given byte length.
- * @param {number} bytes
- * @returns {string}
- */
-function randomHex(bytes) {
-  const arr = new Uint8Array(bytes);
-  crypto.getRandomValues(arr);
-  return Array.from(arr).map(b => b.toString(16).padStart(2, '0')).join('');
-}
-
-/**
- * Async sleep helper.
- * @param {number} ms - Milliseconds to wait.
- * @returns {Promise<void>}
- */
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-/**
  * Escapes HTML special characters to prevent XSS in toast content.
- * @param {string} str
- * @returns {string}
  */
 function escapeHtml(str) {
   return String(str)
