@@ -393,3 +393,8 @@ A short demo showing wallet connection and a successful circuit call is included
 
 ## Live Demo
 https://gentle-crepe-65ffe9.netlify.app
+## Contract Address
+
+Network: Midnight Preprod
+
+`d4e314e2dac3ddd4600c752858739a0ba7ff4f9224e84c2e31f78906fe87a464`
