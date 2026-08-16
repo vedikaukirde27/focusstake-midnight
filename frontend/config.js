@@ -17,5 +17,5 @@ window.FOCUSSTAKE_CONFIG = {
   // Base URL for .prover / .verifier / .bzkir files (must end without slash).
   zkConfigBaseURL: location.origin + '/managed',
   // Optional overrides from the page URL (?proverServerUri=...)
-  proverServerUri: new URLSearchParams(location.search).get('proverServerUri') || 'http://localhost:6300',
+  proverServerUri: new URLSearchParams(location.search).get('proverServerUri') || 'https://api-preprod.1am.xyz',
 };
