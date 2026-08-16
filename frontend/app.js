@@ -32,7 +32,7 @@
  */
 
 import { MidnightClient } from '../src/client.js';
-
+const deployContract = MidnightClient.deployContract;
 // ─── State ──────────────────────────────────────────────────────────────────
 
 /** Central application state — all UI reads from here. */
@@ -648,6 +648,7 @@ window.app = {
   // Wallet
   connectWallet,
   disconnectWallet,
+  deployContract,
   // Inputs
   onAmountChange,
   onDurationChange,

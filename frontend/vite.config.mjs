@@ -38,6 +38,29 @@ export default defineConfig({
     }),
     wasm(),
     viteCommonjs(),
+    {
+      // index.html loads the bundle from ./dist/app.js, so the baked-in Midnight
+      // WASM asset URLs (`/assets/<hash>.wasm` for base '/') must point at the
+      // actual location `/dist/assets/<hash>.wasm`. Vite dev serves `/dist/`
+      // statically and Netlify (frontend folder as site root) serves it too.
+      name: 'rewrite-wasm-asset-urls',
+      generateBundle(_options, bundle) {
+        const wasmAssets = Object.values(bundle)
+          .filter((f) => f.type === 'asset' && f.fileName.endsWith('.wasm'))
+          .map((f) => f.fileName.split('/').pop());
+        if (!wasmAssets.length) return;
+        for (const file of Object.values(bundle)) {
+          if (file.type !== 'chunk') continue;
+          for (const name of wasmAssets) {
+            // The hashed filename is unique, so a plain substring replace is
+            // safe regardless of how the bundler quotes the URL.
+            file.code = file.code
+              .split(`/assets/${name}`)
+              .join(`/dist/assets/${name}`);
+          }
+        }
+      },
+    },
   ],
   build: {
     target: 'esnext',

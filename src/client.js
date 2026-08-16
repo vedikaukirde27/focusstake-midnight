@@ -275,8 +275,12 @@ async function connectWallet() {
       'Midnight Lace wallet extension not found. Install it, enable it for this site, then reload.',
     );
   }
-
-  const initialAPI = window.midnight;
+  const initialAPI = window.midnight['1am'] || window.midnight.lace || window.midnight;
+  if (typeof initialAPI?.connect !== 'function') {
+    throw new Error(
+      'Midnight Lace API not found on window.midnight. Please ensure the Midnight Lace wallet extension is installed and enabled.',
+    );
+  }
   connectedAPI = await initialAPI.connect(config.networkId);
 
   configuration = await connectedAPI.getConfiguration();
@@ -319,6 +323,7 @@ async function connectWallet() {
   };
 
   // Ensure a stake secret exists for this wallet + contract and store it as PS.
+  privateStateProvider.setContractAddress(config.contractAddress);
   privateStateId = `focusstake:stakeSecret:${shieldedAddress}`;
   const existing = await privateStateProvider.get(privateStateId);
   currentSecret = existing ?? generateStakeSecret();
